@@ -26,6 +26,10 @@ do
     RC=2
   fi
 done
+if grep -q '@types/react-dom.*\^18\.3\.12' "${ROOT}/frontend/package.json"; then
+  printf '[ERR] Unresolvable @types/react-dom range in frontend/package.json\n' >&2
+  RC=2
+fi
 if [ "$RC" -eq 0 ]; then
   printf '[OK] All repository assertions passed.\n'
 fi
