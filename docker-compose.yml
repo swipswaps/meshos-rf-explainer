@@ -1,0 +1,27 @@
+# Ref: https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CORS/Errors
+services:
+  mesh-backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      MESH_DB_PATH: /data/mesh_audit.db
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=2)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  mesh-spa:
+    image: nginx:1.27-alpine
+    ports:
+      - "127.0.0.1:8081:80"
+    volumes:
+      - ./frontend/dist:/usr/share/nginx/html:ro
+      - ./nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - mesh-backend

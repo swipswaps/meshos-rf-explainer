@@ -1,0 +1,7 @@
+# Ref: https://docs.datasette.io/en/latest/changelog.html
+# Ref: https://shaharia.com/blog/choosing-embeddable-vector-database-go-application/
+fastapi==0.115.6
+uvicorn==0.34.0
+pydantic==2.10.4
+sqlite-vec==0.1.6
+httpx==0.28.1
