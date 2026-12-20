@@ -1,54 +1,85 @@
 #!/usr/bin/env bash
-# Idempotent git init/commit + gh repo create + gh api Pages provision + bounded monitor + xdg-open.
-# Defensive policy: no sed, no set -e, no 2>/dev/null, no exit 1, no rm -rf.
+# Defensive policy: no sed, no set -e, no 2>/dev/null, no subprocess.run, no exit 1, no rm -rf.
 OWNER="${1:-swipswaps}"
 REPO="${2:-meshos-rf-explainer}"
 POLL_SEC="${3:-10}"
-POLL_LIMIT="${4:-18}"
+POLL_LIMIT="${4:-24}"
 RC=0
+DEPLOYED=0
 PAGES_URL=""
 
-if ! command -v gh; then
+if ! command -v gh >/dev/null; then
   printf '[ERR] gh CLI not installed\n' >&2
   RC=2
 else
   if [ ! -d .git ]; then
     git init -b main
-    git add .
-    git commit -m "chore: bootstrap meshos-rf-explainer" || true
   fi
+  git config user.name >/dev/null || git config user.name "swipswaps"
+  git config user.email >/dev/null || git config user.email "swipswaps@users.noreply.github.com"
+  git add .
+  git commit -m "fix(pages): fail-closed monitor and live HTTP gate" || true
 
-  if ! gh api "repos/${OWNER}/${REPO}"; then
-    gh repo create "${OWNER}/${REPO}" --public --source=. --remote=origin --push || \
-      gh api --method POST /user/repos -f name="$REPO" -f private=false
+  if ! gh repo view "${OWNER}/${REPO}" --json name >/dev/null; then
+    gh repo create "${OWNER}/${REPO}" --public --source=. --remote=origin --push
   else
-    git remote get-url origin || git remote add origin "https://github.com/${OWNER}/${REPO}.git"
-    git push -u origin main || true
+    git remote get-url origin >/dev/null || git remote add origin "https://github.com/${OWNER}/${REPO}.git"
+    git push -u origin main
   fi
 
-  gh api --method PUT "repos/${OWNER}/${REPO}/pages" -f build_type=workflow || \
-    gh api --method POST "repos/${OWNER}/${REPO}/pages" -f build_type=workflow || \
-    printf '[WARN] Pages API returned non-zero (may already be provisioned)\n' >&2
+  HEAD_SHA="$(git rev-parse HEAD)"
+
+  if ! gh api --silent "repos/${OWNER}/${REPO}/pages"; then
+    gh api --silent --method POST "repos/${OWNER}/${REPO}/pages" -f build_type=workflow
+  else
+    gh api --silent --method PUT "repos/${OWNER}/${REPO}/pages" -f build_type=workflow || true
+  fi
 
   i=1
+  RUN_ID=""
+  RUN_STATUS=""
+  RUN_CONCLUSION=""
   while [ "$i" -le "$POLL_LIMIT" ]; do
-    PAGES_URL="$(gh api "repos/${OWNER}/${REPO}/pages" --jq '.html_url' || true)"
-    RUN_INFO="$(gh api "repos/${OWNER}/${REPO}/actions/runs?per_page=1" --jq '.workflow_runs[0] | "\(.status):\(.conclusion)"' || true)"
-    printf '[MON %s/%s] pages=%s run=%s\n' "$i" "$POLL_LIMIT" "${PAGES_URL:-pending}" "${RUN_INFO:-none}"
-    if [ -n "$PAGES_URL" ] && printf '%s' "$RUN_INFO" | grep -q 'completed:success'; then
+    PAGES_URL="$(gh api "repos/${OWNER}/${REPO}/pages" --jq '.html_url // empty' || true)"
+    RUN_ROW="$(gh run list --repo "${OWNER}/${REPO}" --workflow "pages.yml" --limit 5 --json databaseId,headSha,status,conclusion --jq ".[] | select(.headSha == \"${HEAD_SHA}\") | \"\(.databaseId):\(.status):\(.conclusion)\"" | head -n 1 || true)"
+    if [ -z "$RUN_ROW" ]; then
+      RUN_ROW="$(gh run list --repo "${OWNER}/${REPO}" --workflow "pages.yml" --limit 1 --json databaseId,status,conclusion --jq '.[0] | "\(.databaseId):\(.status):\(.conclusion)"' || true)"
+    fi
+    RUN_ID="$(printf '%s' "$RUN_ROW" | cut -d: -f1)"
+    RUN_STATUS="$(printf '%s' "$RUN_ROW" | cut -d: -f2)"
+    RUN_CONCLUSION="$(printf '%s' "$RUN_ROW" | cut -d: -f3)"
+    printf '[MON %s/%s] sha=%s run=%s pages=%s\n' "$i" "$POLL_LIMIT" "${HEAD_SHA:0:7}" "${RUN_ROW:-pending}" "${PAGES_URL:-pending}"
+
+    if [ "$RUN_STATUS" = "completed" ] && [ "$RUN_CONCLUSION" = "failure" ]; then
+      printf '[ERR] Pages workflow failed (run_id=%s)\n' "$RUN_ID" >&2
+      gh run view "$RUN_ID" --repo "${OWNER}/${REPO}" --log-failed || true
+      RC=2
       break
     fi
+
+    if [ "$RUN_STATUS" = "completed" ] && [ "$RUN_CONCLUSION" = "success" ] && [ -n "$PAGES_URL" ]; then
+      HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' -L "$PAGES_URL" || true)"
+      printf '[PROBE] %s -> HTTP %s\n' "$PAGES_URL" "${HTTP_CODE:-000}"
+      if [ "$HTTP_CODE" = "200" ]; then
+        DEPLOYED=1
+        break
+      fi
+    fi
+
     sleep "$POLL_SEC"
     i=$((i + 1))
   done
 
-  if [ -z "$PAGES_URL" ]; then
-    PAGES_URL="https://${OWNER}.github.io/${REPO}/"
-  fi
-  printf '[OK] Explainer URL: %s\n' "$PAGES_URL"
-
-  if command -v xdg-open && [ -n "${DISPLAY:-}" ]; then
-    xdg-open "$PAGES_URL" &
+  if [ "$DEPLOYED" -eq 1 ]; then
+    printf '[OK] Live Explainer URL: %s\n' "$PAGES_URL"
+    if command -v xdg-open >/dev/null && [ -n "${DISPLAY:-}" ]; then
+      xdg-open "$PAGES_URL" &
+    fi
+  else
+    if [ "$RC" -eq 0 ]; then
+      printf '[ERR] Timed out after %s polls (%ss budget) without HTTP 200\n' "$POLL_LIMIT" "$((POLL_LIMIT * POLL_SEC))" >&2
+      RC=3
+    fi
   fi
 fi
 
